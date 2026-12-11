@@ -6,4 +6,27 @@ export default defineConfig({
   server: {
     port: 5173,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules")) {
+            if (id.includes("recharts")) {
+              return "vendor-recharts";
+            }
+            if (id.includes("victory-vendor") || id.includes("d3-")) {
+              return "vendor-d3";
+            }
+            if (id.includes("jspdf")) {
+              return "vendor-jspdf";
+            }
+            if (id.includes("@tanstack/react-table")) {
+              return "vendor-table";
+            }
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

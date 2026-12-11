@@ -43,6 +43,10 @@ export default function App() {
   const [isExplaining, setIsExplaining] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<DashboardTab>("traps");
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [uploadOptions, setUploadOptions] = useState<{ targetCol?: string; sheetName?: string } | null>(
+    null
+  );
 
   const loadSamples = useCallback(async () => {
     try {
@@ -92,10 +96,14 @@ export default function App() {
   };
 
   const handleRunFile = (file: File, options: { targetCol?: string; sheetName?: string }) => {
+    setUploadedFile(file);
+    setUploadOptions(options);
     void runAndPoll(() => submitFileJob(file, options));
   };
 
   const handleRunSample = (sampleName: string, targetCol?: string | null) => {
+    setUploadedFile(null);
+    setUploadOptions(null);
     void runAndPoll(() => submitSampleJob(sampleName, targetCol));
   };
 
@@ -319,6 +327,9 @@ export default function App() {
               <FixCodeModal
                 code={report.remediation_code}
                 astValid={report.remediation_ast_valid}
+                uploadedFile={uploadedFile}
+                targetCol={uploadOptions?.targetCol}
+                sheetName={uploadOptions?.sheetName}
               />
             )}
 

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import csv
 import gc
+import io
 import math
 import re
 import warnings
@@ -24,6 +24,8 @@ from sklearn.feature_selection import mutual_info_classif, mutual_info_regressio
 from sklearn.preprocessing import RobustScaler
 from statsmodels.stats.contingency_tables import StratifiedTable
 from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+from veristat_core.codegen import generate_remediation_code
 
 # ---------------------------------------------------------------------------
 # Constants & Regex Patterns
@@ -52,7 +54,23 @@ PII_PATTERNS: dict[str, re.Pattern[str]] = {
     "credit_card": re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),
 }
 
-FORMULA_INJECTION_RE = re.compile(r"^\s*(?:=[A-Za-z_]|@[A-Za-z_]|[+-][A-Za-z_])")
+FORMULA_INJECTION_RE = re.compile(r"^\s*[=@]")
+SIGNED_NON_NUMERIC_RE = re.compile(r"^\s*[+-]")
+DIRTY_NULL_TOKENS = {
+    "na",
+    "n/a",
+    "null",
+    "none",
+    "nan",
+    "?",
+    "",
+    "-",
+    "--",
+    "unknown",
+    "missing",
+    "undefined",
+    "nil",
+}
 
 MODULE_PENALTIES = {
     "M1": (5, 10),
@@ -189,8 +207,18 @@ def sanitize_numpy(obj: Any) -> Any:
 
 def sanitize_csv_cell(value: Any) -> Any:
     """Prefix potentially dangerous spreadsheet formula strings to neutralize CSV formula injection."""
-    if isinstance(value, str) and FORMULA_INJECTION_RE.match(value):
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip()
+    if not stripped:
+        return value
+    if FORMULA_INJECTION_RE.match(stripped):
         return "'" + value
+    if SIGNED_NON_NUMERIC_RE.match(stripped):
+        try:
+            float(stripped.replace(",", ""))
+        except ValueError:
+            return "'" + value
     return value
 
 
@@ -249,7 +277,7 @@ def _stratified_sample_polars(
             frac = max_rows / n_rows
             parts: list[pl.DataFrame] = []
             for (_,), group in df_pl.group_by(target_col, maintain_order=True):
-                take_n = max(1, min(group.height, int(round(group.height * frac))))
+                take_n = max(1, min(group.height, round(group.height * frac)))
                 parts.append(group.sample(n=take_n, seed=seed))
             sampled = pl.concat(parts)
             if sampled.height > max_rows:
@@ -259,69 +287,45 @@ def _stratified_sample_polars(
     return df_pl.sample(n=max_rows, seed=seed), True
 
 
-def load_dataframe(
-    source: str | Path | pd.DataFrame | pl.DataFrame,
+def load_dataframe_from_bytes(
+    raw_bytes: bytes,
+    ext: str,
     sheet_name: str | None = None,
     target_col: str | None = None,
-    max_rows: int = MAX_SAMPLE_ROWS,
+    max_rows: int | None = MAX_SAMPLE_ROWS,
 ) -> tuple[pd.DataFrame, IngestionMeta]:
-    """Load CSV, Parquet, Excel (read_only=True), or in-memory DataFrames safely."""
-    if isinstance(source, pd.DataFrame):
-        orig_n = len(source)
-        if orig_n > max_rows:
-            pl_df, was_sampled = _stratified_sample_polars(pl.from_pandas(source), max_rows, target_col)
-            out_df = pl_df.to_pandas()
-            del pl_df
-            gc.collect()
-        else:
-            out_df = source.copy()
-            was_sampled = False
-        return out_df, IngestionMeta(
-            source_type="pandas_dataframe",
-            original_rows=orig_n,
-            analyzed_rows=len(out_df),
-            sampled=was_sampled,
-        )
-
-    if isinstance(source, pl.DataFrame):
-        orig_n = source.height
-        pl_df, was_sampled = _stratified_sample_polars(source, max_rows, target_col)
-        out_df = pl_df.to_pandas()
-        del pl_df
-        gc.collect()
-        return out_df, IngestionMeta(
-            source_type="polars_dataframe",
-            original_rows=orig_n,
-            analyzed_rows=len(out_df),
-            sampled=was_sampled,
-        )
-
-    path = Path(source)
-    suffix = path.suffix.lower()
+    """Load CSV, TSV, Parquet, or Excel strictly in memory (zero disk writes)."""
+    suffix = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
 
     if suffix in {".csv", ".tsv", ".txt"}:
-        raw_bytes = path.read_bytes()
         encoding = _detect_encoding(raw_bytes)
         sample_text = raw_bytes[:16384].decode(encoding, errors="replace")
         delimiter = "\t" if suffix == ".tsv" else _detect_delimiter(sample_text)
-        del raw_bytes
         try:
             pl_df = pl.read_csv(
-                path,
+                io.BytesIO(raw_bytes),
                 separator=delimiter,
                 encoding="utf8" if encoding.lower().replace("-", "") == "utf8" else "utf8-lossy",
                 ignore_errors=True,
                 infer_schema_length=2000,
             )
             orig_n = pl_df.height
-            pl_df, was_sampled = _stratified_sample_polars(pl_df, max_rows, target_col)
+            if max_rows is not None and orig_n > max_rows:
+                pl_df, was_sampled = _stratified_sample_polars(pl_df, max_rows, target_col)
+            else:
+                was_sampled = False
             df_pd = pl_df.to_pandas()
             del pl_df
-        except Exception:
-            df_pd = pd.read_csv(path, sep=delimiter, encoding=encoding, encoding_errors="replace")
+        except (pl.exceptions.PolarsError, UnicodeDecodeError, ValueError, OSError):
+            df_pd = pd.read_csv(
+                io.BytesIO(raw_bytes),
+                sep=delimiter,
+                encoding=encoding,
+                encoding_errors="replace",
+            )
             orig_n = len(df_pd)
             was_sampled = False
-            if orig_n > max_rows:
+            if max_rows is not None and orig_n > max_rows:
                 df_pd = df_pd.sample(n=max_rows, random_state=42).reset_index(drop=True)
                 was_sampled = True
         gc.collect()
@@ -335,9 +339,12 @@ def load_dataframe(
         )
 
     if suffix == ".parquet":
-        pl_df = pl.read_parquet(path)
+        pl_df = pl.read_parquet(io.BytesIO(raw_bytes))
         orig_n = pl_df.height
-        pl_df, was_sampled = _stratified_sample_polars(pl_df, max_rows, target_col)
+        if max_rows is not None and orig_n > max_rows:
+            pl_df, was_sampled = _stratified_sample_polars(pl_df, max_rows, target_col)
+        else:
+            was_sampled = False
         df_pd = pl_df.to_pandas()
         del pl_df
         gc.collect()
@@ -349,7 +356,7 @@ def load_dataframe(
         )
 
     if suffix == ".xlsx":
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
         try:
             sheets = list(wb.sheetnames)
             if not sheets:
@@ -375,7 +382,6 @@ def load_dataframe(
             for row in all_rows_iter:
                 data_rows.append(row)
 
-            # Trim trailing completely empty rows
             cleaned_rows = [
                 row[: len(headers)]
                 for row in data_rows
@@ -387,7 +393,7 @@ def load_dataframe(
 
         orig_n = len(df_pd)
         was_sampled = False
-        if orig_n > max_rows:
+        if max_rows is not None and orig_n > max_rows:
             pl_df, was_sampled = _stratified_sample_polars(pl.from_pandas(df_pd), max_rows, target_col)
             df_pd = pl_df.to_pandas()
             del pl_df
@@ -405,9 +411,146 @@ def load_dataframe(
     raise ValueError(f"Unsupported file format: '{suffix}'. Supported: .csv, .tsv, .xlsx, .parquet")
 
 
+def load_dataframe(
+    source: str | Path | pd.DataFrame | pl.DataFrame,
+    sheet_name: str | None = None,
+    target_col: str | None = None,
+    max_rows: int | None = MAX_SAMPLE_ROWS,
+) -> tuple[pd.DataFrame, IngestionMeta]:
+    """Load CSV, Parquet, Excel (read_only=True), or in-memory DataFrames safely."""
+    if isinstance(source, pd.DataFrame):
+        orig_n = len(source)
+        if max_rows is not None and orig_n > max_rows:
+            pl_df, was_sampled = _stratified_sample_polars(pl.from_pandas(source), max_rows, target_col)
+            out_df = pl_df.to_pandas()
+            del pl_df
+            gc.collect()
+        else:
+            out_df = source.copy()
+            was_sampled = False
+        return out_df, IngestionMeta(
+            source_type="pandas_dataframe",
+            original_rows=orig_n,
+            analyzed_rows=len(out_df),
+            sampled=was_sampled,
+        )
+
+    if isinstance(source, pl.DataFrame):
+        orig_n = source.height
+        if max_rows is not None and orig_n > max_rows:
+            pl_df, was_sampled = _stratified_sample_polars(source, max_rows, target_col)
+        else:
+            pl_df, was_sampled = source, False
+        out_df = pl_df.to_pandas()
+        del pl_df
+        gc.collect()
+        return out_df, IngestionMeta(
+            source_type="polars_dataframe",
+            original_rows=orig_n,
+            analyzed_rows=len(out_df),
+            sampled=was_sampled,
+        )
+
+    path = Path(source)
+    suffix = path.suffix.lower()
+    if suffix in {".csv", ".tsv", ".txt", ".parquet", ".xlsx"}:
+        if suffix == ".xlsx":
+            # Open file path directly via openpyxl read_only=True for file-path calls
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                sheets = list(wb.sheetnames)
+                if not sheets:
+                    raise ValueError("Excel workbook contains no sheets.")
+                selected_sheet = sheet_name if (sheet_name and sheet_name in sheets) else sheets[0]
+                ws = wb[selected_sheet]
+                preview_rows = []
+                all_rows_iter = ws.iter_rows(values_only=True)
+                for _ in range(25):
+                    try:
+                        preview_rows.append(next(all_rows_iter))
+                    except StopIteration:
+                        break
+                header_idx = _detect_excel_header_row(preview_rows)
+                header_raw = preview_rows[header_idx] if preview_rows else ()
+                headers = [
+                    str(col).strip() if (col is not None and str(col).strip() != "") else f"col_{i}"
+                    for i, col in enumerate(header_raw)
+                ]
+                data_rows = list(preview_rows[header_idx + 1 :])
+                for row in all_rows_iter:
+                    data_rows.append(row)
+                cleaned_rows = [
+                    row[: len(headers)]
+                    for row in data_rows
+                    if any(cell is not None and str(cell).strip() != "" for cell in row)
+                ]
+                df_pd = pd.DataFrame(cleaned_rows, columns=headers)
+            finally:
+                wb.close()
+            orig_n = len(df_pd)
+            was_sampled = False
+            if max_rows is not None and orig_n > max_rows:
+                pl_df, was_sampled = _stratified_sample_polars(pl.from_pandas(df_pd), max_rows, target_col)
+                df_pd = pl_df.to_pandas()
+                del pl_df
+            gc.collect()
+            return df_pd, IngestionMeta(
+                source_type="xlsx",
+                original_rows=orig_n,
+                analyzed_rows=len(df_pd),
+                sampled=was_sampled,
+                sheet_name=selected_sheet,
+                available_sheets=sheets,
+                detected_header_row=header_idx,
+            )
+        raw_bytes = path.read_bytes()
+        try:
+            return load_dataframe_from_bytes(
+                raw_bytes,
+                ext=suffix,
+                sheet_name=sheet_name,
+                target_col=target_col,
+                max_rows=max_rows,
+            )
+        finally:
+            del raw_bytes
+            gc.collect()
+
+    raise ValueError(f"Unsupported file format: '{suffix}'. Supported: .csv, .tsv, .xlsx, .parquet")
+
+
 # ---------------------------------------------------------------------------
 # Layer 2: Semantic Schema, Currency/Date Cleaning, ID Filter & PII Scanner
 # ---------------------------------------------------------------------------
+
+
+def _normalize_dirty_nulls(series: pd.Series) -> pd.Series:
+    """Strip whitespace and convert dirty null strings ('N/A', '?', 'null', '') to NaN."""
+    if series.dtype != object and not pd.api.types.is_string_dtype(series):
+        return series
+    cleaned = [
+        np.nan
+        if (pd.isna(v) or str(v).strip().lower() in DIRTY_NULL_TOKENS)
+        else str(v).strip()
+        for v in series.tolist()
+    ]
+    return pd.Series(cleaned, index=series.index, dtype=object)
+
+
+def _try_parse_numeric_strings(series: pd.Series) -> tuple[pd.Series, bool]:
+    """Convert numeric-encoded string columns (e.g., after dirty-null normalization) to float/int."""
+    if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return series, False
+    non_null = series.dropna()
+    if len(non_null) == 0:
+        return series, False
+    numeric = pd.to_numeric(series, errors="coerce")
+    if numeric.notna().sum() >= 0.70 * len(non_null):
+        valid = numeric.dropna()
+        if series.isna().sum() == 0 and len(valid) > 0 and all(float(v).is_integer() for v in valid):
+            return numeric.astype("int64"), True
+        return numeric.astype(float), True
+    return series, False
 
 
 def _try_parse_currency_or_pct(series: pd.Series) -> tuple[pd.Series, bool]:
@@ -422,7 +565,7 @@ def _try_parse_currency_or_pct(series: pd.Series) -> tuple[pd.Series, bool]:
     if symbol_hits / len(non_null_vals) < 0.10:
         return series, False
     matches = sum(1 for v in non_null_vals if CURRENCY_PCT_RE.match(v))
-    if matches / len(non_null_vals) < 0.80:
+    if matches / len(non_null_vals) < 0.70:
         return series, False
 
     cleaned_vals = [
@@ -430,7 +573,7 @@ def _try_parse_currency_or_pct(series: pd.Series) -> tuple[pd.Series, bool]:
         for v in series.tolist()
     ]
     numeric = pd.to_numeric(pd.Series(cleaned_vals, index=series.index), errors="coerce")
-    if numeric.notna().sum() >= 0.80 * len(non_null_vals):
+    if numeric.notna().sum() >= 0.70 * len(non_null_vals):
         return numeric.astype(float), True
     return series, False
 
@@ -453,7 +596,7 @@ def _try_parse_datetime(series: pd.Series) -> tuple[pd.Series, bool]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         parsed_sample = pd.to_datetime(pd.Series(non_null_vals), errors="coerce")
-    if parsed_sample.notna().mean() >= 0.85:
+    if parsed_sample.notna().mean() >= 0.70:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             parsed_full = pd.to_datetime(series, errors="coerce")
@@ -508,7 +651,8 @@ def _infer_schema(
     n_rows = len(work_df)
 
     for col in list(work_df.columns):
-        s = work_df[col]
+        s = _normalize_dirty_nulls(work_df[col])
+        work_df[col] = s
         pii_types, formula_risk = _scan_pii_and_formula_risk(s)
         if pii_types:
             pii_warnings.append({"column": str(col), "pii_types": pii_types})
@@ -520,10 +664,15 @@ def _infer_schema(
             work_df[col] = s_num
             s = s_num
         else:
-            s_dt, is_dt = _try_parse_datetime(s)
-            if is_dt:
-                work_df[col] = s_dt
-                s = s_dt
+            s_plain_num, is_plain_num = _try_parse_numeric_strings(s)
+            if is_plain_num:
+                work_df[col] = s_plain_num
+                s = s_plain_num
+            else:
+                s_dt, is_dt = _try_parse_datetime(s)
+                if is_dt:
+                    work_df[col] = s_dt
+                    s = s_dt
 
         non_null_count = int(s.notna().sum())
         null_count = int(n_rows - non_null_count)
@@ -561,17 +710,17 @@ def _infer_schema(
         elif pd.api.types.is_numeric_dtype(s):
             non_null_vals = s.dropna()
             is_binary = set(non_null_vals.unique()).issubset({0, 1})
+            all_whole = len(non_null_vals) > 0 and all(float(v).is_integer() for v in non_null_vals)
             if is_binary:
                 scale = "Nominal"
             elif (
-                pd.api.types.is_integer_dtype(s)
+                all_whole
                 and 3 <= unique_count <= 10
-                and len(non_null_vals) > 0
                 and int(non_null_vals.min()) >= 0
                 and int(non_null_vals.max()) <= 10
             ):
                 scale = "Ordinal"
-            elif pd.api.types.is_integer_dtype(s) and unique_count <= 20:
+            elif all_whole and unique_count <= 20:
                 scale = "Discrete"
             else:
                 scale = "Continuous"
@@ -716,8 +865,22 @@ def _run_m1_distributions(
         top_frac = float(vc.iloc[0] / len(vals))
 
         is_zero_or_one = math.isclose(top_val, 0.0, abs_tol=1e-9) or math.isclose(top_val, 1.0, abs_tol=1e-9)
+        is_binary_col = len(uniq) <= 2
+        is_date_or_indicator_col = str(col).lower().endswith(
+            ("_year", "_month", "_dayofweek", "_day", "_hour", "_is_missing", "_was_imputed")
+        )
         is_discrete_likert = (len(uniq) < 10) and all(float(u).is_integer() for u in uniq)
-        if not is_zero_or_one and not is_discrete_likert and top_frac > 0.10:
+        has_explicit_indicator = (
+            f"{col}_was_imputed" in df.columns or f"{col}_is_missing" in df.columns
+        )
+        if (
+            not is_zero_or_one
+            and not is_binary_col
+            and not is_date_or_indicator_col
+            and not is_discrete_likert
+            and not has_explicit_indicator
+            and top_frac > 0.10
+        ):
             mean_val = float(np.mean(vals))
             median_val = float(np.median(vals))
             matches_mean = abs(top_val - mean_val) <= 1e-3 or round(top_val, 3) == round(mean_val, 3)
@@ -764,7 +927,8 @@ def _run_m1_distributions(
 def _run_m2_missingness(
     df: pd.DataFrame,
     profile_map: dict[str, ColumnProfile],
-) -> tuple[list[TrapCard], list[str]]:
+    target_col: str | None = None,
+) -> tuple[list[TrapCard], list[str], dict[str, list[str]]]:
     """[M2] Missingness Mechanism Classifier (MCAR vs MAR/MNAR) with BH-FDR + Effect Size Guards."""
     null_cols = [
         col
@@ -772,12 +936,15 @@ def _run_m2_missingness(
         if not prof.is_id_excluded and not prof.is_constant_or_sparse and 2.0 <= prof.null_pct <= 60.0
     ]
     if not null_cols:
-        return [], []
+        return [], [], {}
 
     candidate_features = [
         col
         for col, prof in profile_map.items()
-        if not prof.is_id_excluded and not prof.is_constant_or_sparse and prof.scale in {"Continuous", "Discrete", "Nominal", "Ordinal"}
+        if not prof.is_id_excluded
+        and not prof.is_constant_or_sparse
+        and not col.endswith(("_is_missing", "_was_imputed"))
+        and prof.scale in {"Continuous", "Discrete", "Nominal", "Ordinal"}
     ]
 
     raw_tests: list[dict[str, Any]] = []
@@ -822,7 +989,7 @@ def _run_m2_missingness(
                 ct = pd.crosstab(null_mask[valid], df[feat].iloc[valid])
                 if ct.shape[0] < 2 or ct.shape[1] < 2:
                     continue
-                chi2, p_val, _, _ = stats.chi2_contingency(ct.to_numpy(), correction=False)
+                _, p_val, _, _ = stats.chi2_contingency(ct.to_numpy(), correction=False)
                 v = _cramers_v(ct.to_numpy())
                 raw_tests.append(
                     {
@@ -837,7 +1004,7 @@ def _run_m2_missingness(
                 )
 
     if not raw_tests:
-        return [], []
+        return [], [], {}
 
     adj_pvals = _benjamini_hochberg([t["raw_p"] for t in raw_tests])
     significant_findings: list[dict[str, Any]] = []
@@ -848,10 +1015,34 @@ def _run_m2_missingness(
             significant_findings.append(test_res)
 
     if not significant_findings:
-        return [], []
+        return [], [], {}
 
     significant_findings.sort(key=lambda d: (d["fdr_p"], -d["effect_size"]))
     mar_cols = sorted({f["missing_col"] for f in significant_findings})
+    mar_group_cols: dict[str, list[str]] = {}
+    for m_col in mar_cols:
+        m_prof = profile_map[m_col]
+        if m_prof.scale not in {"Continuous", "Discrete"}:
+            continue
+        candidates: list[str] = []
+        for finding in significant_findings:
+            if finding["missing_col"] != m_col:
+                continue
+            rel_col = finding["related_col"]
+            if rel_col == target_col:
+                continue
+            rel_prof = profile_map.get(rel_col)
+            if (
+                rel_prof is not None
+                and rel_prof.scale in {"Nominal", "Ordinal"}
+                and 2 <= rel_prof.unique_count <= 20
+                and not rel_prof.pii_types
+                and rel_col not in candidates
+            ):
+                candidates.append(rel_col)
+        if candidates:
+            mar_group_cols[m_col] = candidates
+
     top = significant_findings[0]
     card = TrapCard(
         module_id="M2",
@@ -867,7 +1058,7 @@ def _run_m2_missingness(
         affected_columns=mar_cols,
         evidence={"total_tests_run": len(raw_tests), "findings": significant_findings[:8]},
     )
-    return [card], mar_cols
+    return [card], mar_cols, mar_group_cols
 
 
 def _run_m3_simpsons_paradox(
@@ -1035,7 +1226,7 @@ def _run_m3_simpsons_paradox(
                         st = StratifiedTable(cmh_tables)
                         cmh_or = float(st.oddsratio_pooled)
                         cmh_p = float(st.test_null_odds().pvalue)
-                    except Exception:
+                    except (ValueError, ZeroDivisionError, ArithmeticError, RuntimeError, np.linalg.LinAlgError):
                         pass
 
                     paradoxes.append(
@@ -1104,50 +1295,167 @@ def _run_m4_collinearity_and_leakage(
     df: pd.DataFrame,
     profile_map: dict[str, ColumnProfile],
     target_col: str | None,
-) -> tuple[list[TrapCard], list[str], list[str]]:
-    """[M4] Median-Imputed Top-30 VIF, Linear + Non-Linear MI Target Leakage, and Post-Event Null Leakage."""
-    # 1. VIF on median-imputed, zero-variance-stripped top-30 variance features
+    spike_cols: list[str] | None = None,
+    anomaly_indices: list[int] | None = None,
+) -> tuple[list[TrapCard], list[str], list[str], list[str]]:
+    """[M4] Anomaly/Spike-Masked VIF Cluster Pruning, Linear + Non-Linear MI & Post-Event Null Leakage."""
+    spike_set = set(spike_cols or [])
+    orig_order = {col: idx for idx, col in enumerate(df.columns)}
+
+    # 1. VIF on non-anomaly, non-spike complete/median-imputed top-30 variance features
     vif_candidates = [
         col
         for col, prof in profile_map.items()
         if not prof.is_id_excluded
         and not prof.is_constant_or_sparse
+        and not col.endswith(("_is_missing", "_was_imputed"))
         and prof.scale in {"Continuous", "Discrete"}
         and col != target_col
     ]
 
     high_vif_cols: list[dict[str, Any]] = []
+    vif_drop_cols: list[str] = []
     if len(vif_candidates) >= 2:
         vif_df = df[vif_candidates].apply(pd.to_numeric, errors="coerce")
-        vif_df = vif_df.fillna(vif_df.median(numeric_only=True))
-        variances = vif_df.var(numeric_only=True)
-        nonzero_cols = [c for c in vif_df.columns if variances.get(c, 0.0) > 1e-12]
-        top_cols = sorted(nonzero_cols, key=lambda c: float(variances[c]), reverse=True)[:MAX_VIF_FEATURES]
+        if anomaly_indices:
+            clean_vif_df = vif_df.drop(index=anomaly_indices, errors="ignore")
+            if len(clean_vif_df) >= 60:
+                vif_df = clean_vif_df
+        for s_col in spike_set:
+            if s_col in vif_df.columns:
+                mode_vals = vif_df[s_col].dropna().mode()
+                if len(mode_vals) > 0:
+                    vif_df.loc[vif_df[s_col] == float(mode_vals.iloc[0]), s_col] = np.nan
+
+        trimmed_variances: dict[str, float] = {}
+        extreme_distortion: dict[str, float] = {}
+        for col_c in vif_df.columns:
+            s_c = vif_df[col_c].dropna()
+            if len(s_c) < 3:
+                trimmed_variances[col_c] = 0.0
+                extreme_distortion[col_c] = 0.0
+                continue
+            q05, q25, med_c, q75, q95 = np.percentile(s_c.to_numpy(dtype=float), [5, 25, 50, 75, 95])
+            trimmed_variances[col_c] = float(s_c.clip(q05, q95).var())
+            iqr_c = max(float(q75 - q25), 1e-9)
+            extreme_distortion[col_c] = float(np.mean(np.abs(s_c.to_numpy(dtype=float) - med_c) > 10.0 * iqr_c))
+
+        nonzero_cols = [c for c in vif_df.columns if trimmed_variances.get(c, 0.0) > 1e-12 or float(vif_df[c].var() or 0.0) > 1e-12]
+
+        def _collinear_priority_key(col_name: str) -> tuple[float, int, float, int]:
+            # (1) lowest missing + extreme-outlier rate, (2) highest 5th-95th trimmed variance, (3) earliest column order
+            miss_plus_extreme = round((profile_map[col_name].null_pct / 100.0) + extreme_distortion.get(col_name, 0.0), 4)
+            dist_score = int(col_name in spike_set) + int((profile_map[col_name].outlier_pct or 0.0) > 15.0)
+            t_var = trimmed_variances.get(col_name, 0.0)
+            var_bucket = -round(math.log1p(max(t_var, 0.0)) / 0.02)
+            return (miss_plus_extreme, dist_score, var_bucket, orig_order.get(col_name, 9999))
+
+        top_cols = sorted(nonzero_cols, key=_collinear_priority_key)[:MAX_VIF_FEATURES]
 
         if len(top_cols) >= 2:
-            X_mat = vif_df[top_cols].to_numpy(dtype=float)
-            # Standardize for numerical stability in OLS condition number before adding intercept
-            stds = np.std(X_mat, axis=0)
-            stds = np.where(stds == 0, 1.0, stds)
-            X_scaled = (X_mat - np.mean(X_mat, axis=0)) / stds
-            exog = np.column_stack([np.ones(X_scaled.shape[0]), X_scaled])
+            complete_vif = vif_df[top_cols].dropna()
+            vif_eval_df = (
+                complete_vif
+                if len(complete_vif) >= 60
+                else vif_df[top_cols].fillna(vif_df[top_cols].median(numeric_only=True))
+            )
 
-            for idx, col_name in enumerate(top_cols):
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore")
-                        vif_val = float(variance_inflation_factor(exog, idx + 1))
-                    if math.isinf(vif_val) or vif_val > 1e8:
-                        profile_map[col_name].vif = None
-                        profile_map[col_name].vif_infinite = True
-                        high_vif_cols.append({"column": col_name, "vif": None, "vif_infinite": True})
-                    elif not math.isnan(vif_val):
-                        profile_map[col_name].vif = round(vif_val, 2)
-                        if vif_val > 10.0:
-                            high_vif_cols.append({"column": col_name, "vif": round(vif_val, 2), "vif_infinite": False})
-                except (np.linalg.LinAlgError, ZeroDivisionError, ValueError):
-                    profile_map[col_name].vif_infinite = True
-                    high_vif_cols.append({"column": col_name, "vif": None, "vif_infinite": True})
+            def _compute_vif_map(cols_subset: list[str]) -> dict[str, float | None]:
+                sub_df = vif_eval_df[cols_subset]
+                X_mat = sub_df.to_numpy(dtype=float)
+                stds = np.std(X_mat, axis=0)
+                stds = np.where(stds == 0, 1.0, stds)
+                X_scaled = (X_mat - np.mean(X_mat, axis=0)) / stds
+                exog = np.column_stack([np.ones(X_scaled.shape[0]), X_scaled])
+                out: dict[str, float | None] = {}
+                for i_sub, cname in enumerate(cols_subset):
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            vv = float(variance_inflation_factor(exog, i_sub + 1))
+                        out[cname] = None if (math.isinf(vv) or vv > 1e8) else (round(vv, 2) if not math.isnan(vv) else None)
+                    except (np.linalg.LinAlgError, ZeroDivisionError, ValueError):
+                        out[cname] = None
+                return out
+
+            init_vifs = _compute_vif_map(top_cols)
+            recorded_vif_cols: set[str] = set()
+            for cname in top_cols:
+                vv = init_vifs.get(cname)
+                if vv is None:
+                    profile_map[cname].vif = None
+                    profile_map[cname].vif_infinite = True
+                    high_vif_cols.append({"column": cname, "vif": None, "vif_infinite": True})
+                    recorded_vif_cols.add(cname)
+                else:
+                    profile_map[cname].vif = vv
+                    if vv > 10.0:
+                        high_vif_cols.append({"column": cname, "vif": vv, "vif_infinite": False})
+                        recorded_vif_cols.add(cname)
+
+            corr_abs_full = vif_df[top_cols].corr().abs()
+            for i_col, c1 in enumerate(top_cols):
+                for c2 in top_cols[i_col + 1 :]:
+                    r_pair = corr_abs_full.loc[c1, c2]
+                    if pd.notna(r_pair) and float(r_pair) > 0.9487:
+                        pair_vif = round(1.0 / max(1e-9, 1.0 - float(r_pair) ** 2), 2)
+                        for col_hit in (c1, c2):
+                            if col_hit not in recorded_vif_cols:
+                                profile_map[col_hit].vif = max(profile_map[col_hit].vif or 0.0, pair_vif)
+                                high_vif_cols.append({"column": col_hit, "vif": pair_vif, "vif_infinite": False})
+                                recorded_vif_cols.add(col_hit)
+
+            # Backward iterative cluster pruning: keep #1 priority per cluster, drop redundant duplicates until VIF <= 10 & |r| <= 0.9487
+            surviving = list(top_cols)
+            while len(surviving) >= 2:
+                sub_corr = vif_df[surviving].corr().abs()
+                pair_hit_cols: set[str] = set()
+                for i_s, c1 in enumerate(surviving):
+                    for c2 in surviving[i_s + 1 :]:
+                        rp = sub_corr.loc[c1, c2]
+                        if pd.notna(rp) and float(rp) > 0.9487:
+                            pair_hit_cols.add(c2)  # c2 always has worse priority than c1
+                if pair_hit_cols:
+                    worst = max(pair_hit_cols, key=lambda c: surviving.index(c))
+                    vif_drop_cols.append(worst)
+                    surviving.remove(worst)
+                    continue
+                cur_vifs = _compute_vif_map(surviving)
+                ols_hits = [c for c in surviving if cur_vifs.get(c) is None or (cur_vifs[c] or 0.0) > 10.0]
+                if not ols_hits:
+                    break
+                worst = ols_hits[-1]
+                vif_drop_cols.append(worst)
+                surviving.remove(worst)
+
+    # Also check numeric Ordinal/Nominal feature pairs for |r| > 0.98 against all surviving non-indicator numeric columns
+    all_num_feats = [
+        col
+        for col, prof in profile_map.items()
+        if col != target_col
+        and col not in vif_drop_cols
+        and not prof.is_id_excluded
+        and not prof.is_constant_or_sparse
+        and not col.endswith(("_is_missing", "_was_imputed"))
+        and pd.api.types.is_numeric_dtype(df[col])
+    ]
+    if len(all_num_feats) >= 2:
+        num_corr = df[all_num_feats].apply(pd.to_numeric, errors="coerce").corr().abs()
+        for i_n, c1 in enumerate(all_num_feats):
+            if c1 in vif_drop_cols:
+                continue
+            for c2 in all_num_feats[i_n + 1 :]:
+                if c2 in vif_drop_cols:
+                    continue
+                rv = num_corr.loc[c1, c2]
+                if pd.notna(rv) and float(rv) > 0.98:
+                    # Drop the one with higher null_pct or later column index
+                    k1 = (round(profile_map[c1].null_pct, 2), orig_order.get(c1, 9999))
+                    k2 = (round(profile_map[c2].null_pct, 2), orig_order.get(c2, 9999))
+                    drop_c = c2 if k1 <= k2 else c1
+                    vif_drop_cols.append(drop_c)
+                    if all(item["column"] != drop_c for item in high_vif_cols):
+                        high_vif_cols.append({"column": drop_c, "vif": round(1.0 / max(1e-9, 1.0 - float(rv) ** 2), 2), "vif_infinite": False})
 
     # 2. Target Leakage (Supervised Mode A)
     leakage_findings: list[dict[str, Any]] = []
@@ -1172,13 +1480,22 @@ def _run_m4_collinearity_and_leakage(
                 if col == target_col or prof.is_id_excluded:
                     continue
 
-                # 2a. Post-event null leakage (Null-Target Mirror Check)
+                # 2a. Post-event null leakage (Null-Target Mirror Check + One-Sided Purity)
                 if 0.02 <= (prof.null_pct / 100.0) <= 0.98 and is_discrete_target:
                     null_mask = df.loc[valid_target, col].isna().to_numpy()
                     ct = pd.crosstab(null_mask, y_clean)
                     if ct.shape[0] == 2 and ct.shape[1] >= 2:
                         v_null = _cramers_v(ct.to_numpy())
-                        if v_null >= 0.80:
+                        one_sided_leak = False
+                        if False in ct.index and int(ct.loc[False].sum()) >= 20:
+                            obs_row = ct.loc[False]
+                            obs_total = float(obs_row.sum())
+                            dom_cls = obs_row.idxmax()
+                            purity = float(obs_row.loc[dom_cls] / obs_total)
+                            base_rate = float((y_clean == dom_cls).mean())
+                            if purity >= 0.95 and base_rate <= 0.80 and v_null >= 0.45:
+                                one_sided_leak = True
+                        if v_null >= 0.80 or one_sided_leak:
                             leakage_findings.append(
                                 {
                                     "column": col,
@@ -1198,21 +1515,37 @@ def _run_m4_collinearity_and_leakage(
                     if is_discrete_target:
                         x_arr = x_series.to_numpy(dtype=float)[mask]
                         y_sub = y_codes[mask]
-                        if len(x_arr) < 20 or len(np.unique(y_sub)) < 2:
+                        if len(x_arr) < 20:
+                            continue
+                        # Combined missingness + value Mutual Information catches partial post-event features
+                        sentinel_val = float(np.min(x_arr)) - 1e6
+                        x_full = x_series.fillna(sentinel_val).to_numpy(dtype=float)
+                        mi_full = float(mutual_info_classif(x_full.reshape(-1, 1), y_codes, random_state=42)[0])
+                        nmi_full = mi_full / max(target_entropy, 1e-9)
+                        if len(np.unique(y_sub)) < 2:
+                            if nmi_full > 0.70:
+                                leakage_findings.append(
+                                    {
+                                        "column": col,
+                                        "leakage_type": "post_event_mi_leakage",
+                                        "mutual_info": round(mi_full, 4),
+                                        "normalized_mi": round(nmi_full, 4),
+                                    }
+                                )
                             continue
                         r_p, _ = _safe_pearson_r(x_arr, y_sub.astype(float))
                         r_s = _safe_spearman_r(x_arr, y_sub.astype(float))
                         mi = float(mutual_info_classif(x_arr.reshape(-1, 1), y_sub, random_state=42)[0])
                         nmi = mi / max(target_entropy, 1e-9)
-                        if abs(r_p) > 0.95 or abs(r_s) > 0.95 or nmi > 0.70:
+                        if abs(r_p) > 0.95 or abs(r_s) > 0.95 or nmi > 0.70 or nmi_full > 0.70:
                             leakage_findings.append(
                                 {
                                     "column": col,
                                     "leakage_type": "linear_or_nonlinear_target_leakage",
                                     "pearson_r": round(r_p, 4),
                                     "spearman_r": round(r_s, 4),
-                                    "mutual_info": round(mi, 4),
-                                    "normalized_mi": round(nmi, 4),
+                                    "mutual_info": round(max(mi, mi_full), 4),
+                                    "normalized_mi": round(max(nmi, nmi_full), 4),
                                 }
                             )
                     else:
@@ -1307,14 +1640,14 @@ def _run_m4_collinearity_and_leakage(
             )
         )
 
-    return cards, vif_names if high_vif_cols else [], leak_names if leakage_findings else []
+    return cards, vif_names if high_vif_cols else [], leak_names if leakage_findings else [], vif_drop_cols
 
 
 def _run_m5_multivariate_anomalies(
     df: pd.DataFrame,
     profile_map: dict[str, ColumnProfile],
     target_col: str | None,
-) -> tuple[list[TrapCard], list[int]]:
+) -> tuple[list[TrapCard], list[int], list[str], float]:
     """[M5] Isolation Forest on RobustScaler numeric subspace + Top-5 Row Inspector."""
     num_cols = [
         col
@@ -1325,14 +1658,14 @@ def _run_m5_multivariate_anomalies(
         and col != target_col
     ]
     if len(num_cols) < 2 or len(df) < 30:
-        return [], []
+        return [], [], [], 0.0
 
     num_df = df[num_cols].apply(pd.to_numeric, errors="coerce")
     num_df = num_df.fillna(num_df.median(numeric_only=True))
     # Drop zero-IQR/zero-std columns
     valid_cols = [c for c in num_df.columns if float(num_df[c].std()) > 1e-12]
     if len(valid_cols) < 2:
-        return [], []
+        return [], [], [], 0.0
 
     X = num_df[valid_cols].to_numpy(dtype=float)
     X_scaled = RobustScaler().fit_transform(X)
@@ -1352,10 +1685,10 @@ def _run_m5_multivariate_anomalies(
     extreme_mask = (preds == -1) & (mahal_sq > chi2_thresh)
     extreme_count = int(extreme_mask.sum())
     anomaly_frac = float(np.mean(preds == -1))
-    min_extreme_rows = max(2, int(math.ceil(0.005 * len(df))))
+    min_extreme_rows = max(2, math.ceil(0.002 * len(df)))
 
     if extreme_count < min_extreme_rows:
-        return [], []
+        return [], [], [], 0.0
 
     # Prioritize rows confirmed by both IsolationForest and precision Mahalanobis distance
     extreme_order = np.argsort(np.where(extreme_mask, scores, 1.0))[:5]
@@ -1374,7 +1707,7 @@ def _run_m5_multivariate_anomalies(
         )
     top5_indices = [r["row_index"] for r in top_rows_info]
 
-    flagged_indices = [int(i) for i in np.where(extreme_mask)[0][:20]] or top5_indices
+    flagged_indices = [int(df.index[i]) for i in np.where(extreme_mask)[0]] or top5_indices
     top_contrib_cols = sorted(
         {feat for row in top_rows_info[:3] for feat in row["contributing_features"][:2]}
     )
@@ -1395,7 +1728,7 @@ def _run_m5_multivariate_anomalies(
             "top_5_suspicious_rows": top_rows_info,
         },
     )
-    return [card], flagged_indices
+    return [card], flagged_indices, valid_cols, chi2_thresh
 
 
 def _run_m6_sample_and_clt(
@@ -1410,7 +1743,7 @@ def _run_m6_sample_and_clt(
             continue
         if prof.scale in {"Nominal", "Ordinal"} and 2 <= prof.unique_count <= 15:
             vc = df[col].dropna().value_counts()
-            tiny = vc[vc < MIN_SUBGROUP_N]
+            tiny = vc[(vc < MIN_SUBGROUP_N) & (vc.index.astype(str).str.strip().str.lower() != "other")]
             if len(tiny) > 0:
                 small_subgroups.append(
                     {
@@ -1471,117 +1804,6 @@ def _run_m6_sample_and_clt(
 
 
 # ---------------------------------------------------------------------------
-# Layer 4: AST-Validated Pandas Remediation Code Generator
-# ---------------------------------------------------------------------------
-
-
-def generate_remediation_code(
-    profile_map: dict[str, ColumnProfile],
-    spike_cols: list[str],
-    outlier_cols: list[str],
-    mar_cols: list[str],
-    high_vif_cols: list[str],
-    leakage_cols: list[str],
-    anomaly_indices: list[int],
-    target_col: str | None,
-) -> tuple[str, bool]:
-    """Generate Pandas remediation code using safe bracket notation and validate with ast.parse()."""
-    lines: list[str] = [
-        "import numpy as np",
-        "import pandas as pd",
-        "",
-        "",
-        "def clean_dataset(df: pd.DataFrame) -> pd.DataFrame:",
-        '    """Auto-generated VeriStat remediation pipeline."""',
-        "    df = df.copy()",
-        "",
-    ]
-
-    cleaned_currency = [c for c, p in profile_map.items() if p.was_currency_or_pct_cleaned]
-    if cleaned_currency:
-        lines.append("    # 1. Parse string-encoded currency / percentage columns")
-        for col in cleaned_currency:
-            lines.append(
-                f"    if {col!r} in df.columns and not pd.api.types.is_numeric_dtype(df[{col!r}]):"
-            )
-            lines.append(
-                f"        df[{col!r}] = pd.to_numeric(df[{col!r}].astype(object).astype(str).str.replace(r'[$€£₹¥,\\s%]', '', regex=True), errors='coerce')"
-            )
-        lines.append("")
-
-    vif_to_drop = high_vif_cols[1:] if len(high_vif_cols) > 1 else high_vif_cols
-    drop_cols = sorted(
-        {
-            *(c for c, p in profile_map.items() if p.is_id_excluded or p.is_constant_or_sparse),
-            *leakage_cols,
-            *vif_to_drop,
-        }
-    )
-    if target_col and target_col in drop_cols:
-        drop_cols.remove(target_col)
-
-    if drop_cols:
-        lines.append("    # 2. Drop IDs, constant/sparse columns, target-leaking features, and high-VIF redundancies")
-        lines.append(f"    cols_to_drop = [c for c in {drop_cols!r} if c in df.columns]")
-        lines.append("    df = df.drop(columns=cols_to_drop)")
-        lines.append("")
-
-    if spike_cols:
-        lines.append("    # 3. Restore synthetic mean/median imputation spikes back to NaN + indicator")
-        for col in spike_cols:
-            lines.append(f"    if {col!r} in df.columns:")
-            lines.append(f"        _vals = pd.to_numeric(df[{col!r}], errors='coerce')")
-            lines.append("        _mode = _vals.mode()")
-            lines.append("        if len(_mode) > 0:")
-            lines.append("            _spike_val = float(_mode.iloc[0])")
-            lines.append(f"            df[{f'{col}_was_imputed'!r}] = (_vals == _spike_val).astype(int)")
-            lines.append(f"            df.loc[_vals == _spike_val, {col!r}] = np.nan")
-        lines.append("")
-
-    if mar_cols:
-        lines.append("    # 4. Add explicit missingness indicator flags for MAR/MNAR columns")
-        for col in mar_cols:
-            lines.append(f"    if {col!r} in df.columns:")
-            lines.append(f"        df[{f'{col}_is_missing'!r}] = df[{col!r}].isna().astype(int)")
-        lines.append("")
-
-    if outlier_cols:
-        lines.append("    # 5. Winsorize extreme univariate IQR outliers (1st-99th percentile)")
-        for col in outlier_cols:
-            lines.append(f"    if {col!r} in df.columns:")
-            lines.append(f"        _s = pd.to_numeric(df[{col!r}], errors='coerce')")
-            lines.append("        _lo, _hi = _s.quantile([0.01, 0.99])")
-            lines.append(f"        df[{col!r}] = _s.clip(lower=_lo, upper=_hi)")
-        lines.append("")
-
-    if anomaly_indices:
-        lines.append("    # 6. Drop severe multivariate anomaly rows flagged by Isolation Forest")
-        lines.append(f"    _bad_idx = [i for i in {anomaly_indices!r} if i in df.index]")
-        lines.append("    df = df.drop(index=_bad_idx).reset_index(drop=True)")
-        lines.append("")
-
-    pii_cols = [c for c, p in profile_map.items() if p.pii_types and c not in drop_cols]
-    if pii_cols:
-        lines.append("    # 7. Redact unmasked PII columns")
-        for col in pii_cols:
-            lines.append(f"    if {col!r} in df.columns:")
-            lines.append(f"        df[{col!r}] = '[REDACTED_PII]'")
-        lines.append("")
-
-    lines.append("    return df")
-    code = "\n".join(lines) + "\n"
-
-    try:
-        ast.parse(code)
-        ast_valid = True
-    except SyntaxError:
-        ast_valid = False
-        code = "def clean_dataset(df):\n    return df.copy()\n"
-        ast.parse(code)
-    return code, ast_valid
-
-
-# ---------------------------------------------------------------------------
 # Public Entry Point: profile_dataset()
 # ---------------------------------------------------------------------------
 
@@ -1591,6 +1813,7 @@ def profile_dataset(
     target_col: str | None = None,
     sheet_name: str | None = None,
     max_rows: int = MAX_SAMPLE_ROWS,
+    source_type: str | None = None,
 ) -> TruthReport:
     """Execute the full VeriStat 4-layer statistical audit and return a TruthReport."""
     df_raw: pd.DataFrame | None = None
@@ -1602,6 +1825,8 @@ def profile_dataset(
             target_col=target_col,
             max_rows=max_rows,
         )
+        if source_type:
+            ingestion_meta.source_type = source_type.lstrip(".")
 
         active_target = target_col if (target_col and target_col in df_raw.columns) else None
         mode = "supervised" if active_target else "unsupervised"
@@ -1609,14 +1834,22 @@ def profile_dataset(
         df_work, col_profiles, pii_warnings = _infer_schema(df_raw, active_target)
         profile_map = {p.name: p for p in col_profiles}
 
-        # Execute Modules M1 - M6
+        # Execute Modules M1 - M6 (run M5 before M4 so multivariate outliers don't mask VIF collinearity)
         m1_cards, spike_cols, outlier_cols = _run_m1_distributions(df_work, profile_map)
-        m2_cards, mar_cols = _run_m2_missingness(df_work, profile_map)
-        m3_cards = _run_m3_simpsons_paradox(df_work, profile_map, active_target)
-        m4_cards, high_vif_cols, leakage_cols = _run_m4_collinearity_and_leakage(
+        m2_cards, mar_cols, mar_group_cols = _run_m2_missingness(
             df_work, profile_map, active_target
         )
-        m5_cards, anomaly_indices = _run_m5_multivariate_anomalies(df_work, profile_map, active_target)
+        m3_cards = _run_m3_simpsons_paradox(df_work, profile_map, active_target)
+        m5_cards, anomaly_indices, m5_cols, m5_chi2_thresh = _run_m5_multivariate_anomalies(
+            df_work, profile_map, active_target
+        )
+        m4_cards, high_vif_cols, leakage_cols, vif_drop_cols = _run_m4_collinearity_and_leakage(
+            df_work,
+            profile_map,
+            active_target,
+            spike_cols=spike_cols,
+            anomaly_indices=anomaly_indices,
+        )
         m6_cards = _run_m6_sample_and_clt(df_work, profile_map, active_target)
 
         all_cards = [*m1_cards, *m2_cards, *m3_cards, *m4_cards, *m5_cards, *m6_cards]
@@ -1639,6 +1872,11 @@ def profile_dataset(
             leakage_cols=leakage_cols,
             anomaly_indices=anomaly_indices,
             target_col=active_target,
+            mar_group_cols=mar_group_cols,
+            m5_cols=m5_cols,
+            m5_chi2_thresh=m5_chi2_thresh,
+            is_sampled=ingestion_meta.sampled,
+            vif_drop_cols=vif_drop_cols,
         )
 
         return TruthReport(

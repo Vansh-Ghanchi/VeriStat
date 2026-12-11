@@ -1,3 +1,13 @@
+---
+title: VeriStat
+emoji: 🛡️
+colorFrom: indigo
+colorTo: blue
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # VeriStat — Dynamic Dataset Truth-Score & Hallucination Risk Profiler
 
 **VeriStat** is an automated **Pre-Flight Statistical Immune System** for Business Intelligence dashboards, Machine Learning pipelines, and Tabular AI agents (Text-to-SQL / CSV-Chat).
@@ -68,13 +78,22 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate | macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 
-# Run linter and 36-test suite
+# Run linter and 66-test suite
 python -m ruff check .
 python -m pytest
 
 # Start API server
 uvicorn backend.main:app --reload --port 8000
 ```
+
+### Key Backend Endpoints (`/api/*`)
+- `GET /health` & `GET /api/health` — Service health & engine version
+- `GET /api/samples` — List 4 built-in benchmark datasets (`clean` & `trapped`)
+- `POST /api/preview-sheets` — Read-only `.xlsx` worksheet name extractor
+- `POST /api/analyze` & `POST /api/analyze/sample/{sample_name}` — Queue async ephemeral statistical audit (`<= 25 MB`, `10/min` rate limit)
+- `GET /api/status/{job_id}` — Poll async `TruthReport` status
+- `POST /api/clean` — Zero-retention in-memory `clean_dataset(df)` execution streaming a leak-free, zero-NaN ML-ready CSV (`cleaned_<filename>.csv`)
+- `POST /api/explain/{job_id}` — Anonymized schema-only plain-English summary (Groq / Gemini + deterministic fallback)
 
 ### 2. Frontend (`React` + `Vite` + `TypeScript`)
 
@@ -93,7 +112,7 @@ Open `http://localhost:5173` in your browser. Use any of the 4 built-in benchmar
 
 ### Backend on Hugging Face Spaces (Docker — 16 GB RAM Free Tier)
 1. Create a new **Docker** Space on Hugging Face Spaces (blank template).
-2. Push this repository (or connect GitHub) and set the Space to build from [`backend/Dockerfile`](./backend/Dockerfile) (exposes port `7860`).
+2. Push this repository (or connect GitHub); Hugging Face Spaces will automatically read the root [`Dockerfile`](./Dockerfile) and `README.md` YAML metadata (`sdk: docker`, `app_port: 7860`).
 3. Configure Space **Variables / Secrets**:
    - `ALLOWED_ORIGINS`: `https://your-veristat-app.vercel.app`
    - Optional AI summary keys: `GROQ_API_KEY` or `GEMINI_API_KEY` (only anonymized schema metrics are sent; never raw rows).

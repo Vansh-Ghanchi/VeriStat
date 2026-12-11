@@ -1,9 +1,22 @@
 import { Fragment, useState, type ReactNode } from "react";
-import { Check, Code2, Copy, Download, ShieldCheck } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  Code2,
+  Copy,
+  Download,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import { downloadCleanedDataset } from "../api/client";
 
 interface FixCodeModalProps {
   code: string;
   astValid: boolean;
+  uploadedFile?: File | null;
+  targetCol?: string;
+  sheetName?: string;
 }
 
 const PY_KEYWORDS = new Set([
@@ -72,8 +85,16 @@ function highlightPythonLine(line: string): ReactNode[] {
   return parts;
 }
 
-export function FixCodeModal({ code, astValid }: FixCodeModalProps) {
+export function FixCodeModal({
+  code,
+  astValid,
+  uploadedFile,
+  targetCol,
+  sheetName,
+}: FixCodeModalProps) {
   const [copied, setCopied] = useState(false);
+  const [isCleaning, setIsCleaning] = useState(false);
+  const [cleanError, setCleanError] = useState<string | null>(null);
   const lines = code.replace(/\n$/, "").split("\n");
 
   const handleCopy = async () => {
@@ -82,7 +103,7 @@ export function FixCodeModal({ code, astValid }: FixCodeModalProps) {
     setTimeout(() => setCopied(false), 1800);
   };
 
-  const handleDownload = () => {
+  const handleDownloadScript = () => {
     const blob = new Blob([code], { type: "text/x-python;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -92,6 +113,28 @@ export function FixCodeModal({ code, astValid }: FixCodeModalProps) {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadCleanedCsv = async () => {
+    if (!uploadedFile || isCleaning) return;
+    setIsCleaning(true);
+    setCleanError(null);
+    try {
+      const blob = await downloadCleanedDataset(uploadedFile, targetCol, sheetName);
+      const baseStem = uploadedFile.name.replace(/\.[^.]+$/, "") || "dataset";
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `cleaned_${baseStem}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setCleanError(err instanceof Error ? err.message : "Failed to download cleaned CSV.");
+    } finally {
+      setIsCleaning(false);
+    }
   };
 
   return (
@@ -112,7 +155,31 @@ export function FixCodeModal({ code, astValid }: FixCodeModalProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!uploadedFile || isCleaning}
+            title={
+              uploadedFile
+                ? "Run AST-validated remediation in memory and download cleaned CSV"
+                : "Upload a local dataset file to download a cleaned CSV"
+            }
+            onClick={() => void handleDownloadCleanedCsv()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {isCleaning ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Cleaning Dataset...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Download Cleaned CSV</span>
+              </>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => void handleCopy()}
@@ -133,7 +200,7 @@ export function FixCodeModal({ code, astValid }: FixCodeModalProps) {
 
           <button
             type="button"
-            onClick={handleDownload}
+            onClick={handleDownloadScript}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
           >
             <Download className="h-3.5 w-3.5" />
@@ -142,7 +209,19 @@ export function FixCodeModal({ code, astValid }: FixCodeModalProps) {
         </div>
       </div>
 
-      <pre className="mt-4 max-h-[460px] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed">
+      <p className="mt-2.5 text-xs text-slate-400">
+        Tip: Re-upload the downloaded CSV into VeriStat to verify your improved Truth-Score.
+        {!uploadedFile && " (Built-in sample mode: upload a local file to enable Cleaned CSV export.)"}
+      </p>
+
+      {cleanError && (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+          <span>{cleanError}</span>
+        </div>
+      )}
+
+      <pre className="mt-3 max-h-[460px] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed">
         <code>
           {lines.map((line, i) => (
             <Fragment key={i}>

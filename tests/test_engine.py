@@ -13,6 +13,7 @@ import pytest
 
 from veristat_core import (
     BENCHMARK_SPECS,
+    apply_remediation_code,
     get_benchmark_dataset,
     list_benchmarks,
     load_dataframe,
@@ -243,6 +244,7 @@ class TestRuntimeAndIOSafety:
         df = pd.DataFrame(
             {
                 "Gross 'Margin' ($)": base,
+                "Net 'Score' #2": rng.normal(50, 10, size=n),
                 'Discount % "Tier"': rng.choice(["A", "B", "C"], size=n),
                 "Target (0/1)": rng.binomial(1, 0.3, size=n),
             }
@@ -325,3 +327,145 @@ class TestRuntimeAndIOSafety:
         assert report.ingestion.original_rows == 105_000
         assert report.ingestion.sampled is True
         assert report.row_count <= 100_000
+
+    def test_v13_reference_df_prevents_train_test_leakage(self):
+        rng = np.random.default_rng(2026)
+        n_train = 240
+        train_spend = rng.normal(100.0, 5.0, size=n_train)
+        # Inject >15% Tukey IQR outliers into train_df to trigger 1st/99th percentile winsorization
+        train_outliers = rng.normal(50.0, 3.0, size=n_train)
+        out_idx = rng.choice(n_train, size=50, replace=False)
+        train_outliers[out_idx] = rng.uniform(120.0, 180.0, size=len(out_idx))
+        train_df = pd.DataFrame(
+            {
+                "tier": rng.choice(["Silver", "Gold"], size=n_train, p=[0.7, 0.3]),
+                "spend": np.round(train_spend, 2),
+                "burst_metric": np.round(train_outliers, 2),
+                "target": rng.binomial(1, 0.3, size=n_train),
+            }
+        )
+        # Deliberate missingness in train so imputation runs cleanly
+        train_df.loc[:9, "spend"] = np.nan
+        train_df.loc[10:15, "tier"] = None
+
+        # Test set has shifted spend (~9000), huge outlier burst (50000), & minority tier ("Bronze") as majority
+        test_df = pd.DataFrame(
+            {
+                "tier": ["Bronze", "Bronze", "Bronze", None, "Gold"],
+                "spend": [9000.0, 9100.0, np.nan, 9200.0, np.nan],
+                "burst_metric": [50.0, 52.0, 50_000.0, 48.0, 51.0],
+                "target": [0, 1, 0, 1, 0],
+            }
+        )
+
+        report = profile_dataset(train_df, target_col="target")
+        ns: dict = {}
+        exec(report.remediation_code, ns)  # noqa: S102
+        clean_fn = ns["clean_dataset"]
+
+        cleaned_test = clean_fn(test_df, reference_df=train_df)
+        assert int(cleaned_test.isna().sum().sum()) == 0
+
+        expected_train_median = float(train_df["spend"].median())
+        expected_train_hi = float(train_df["burst_metric"].quantile(0.99))
+        # Missing spend in test must use train median (~100), NOT test median (~9100)
+        assert abs(float(cleaned_test.loc[2, "spend"]) - expected_train_median) < 1e-6
+        # Missing category in test must use train mode ("Silver"), NOT test mode ("Bronze")
+        assert cleaned_test.loc[3, "tier"] == "Silver"
+        # Extreme outlier in test (50,000) must clip strictly to train's 99th percentile
+        assert abs(float(cleaned_test.loc[2, "burst_metric"]) - expected_train_hi) < 1e-6
+
+    def test_v13_mar_subgroup_conditioned_median_imputation(self):
+        rng = np.random.default_rng(404)
+        n = 450
+        tiers = rng.choice(["SMB", "Enterprise"], size=n, p=[0.5, 0.5])
+        income = np.where(
+            tiers == "SMB",
+            rng.normal(30_000.0, 1500.0, size=n),
+            rng.normal(120_000.0, 2000.0, size=n),
+        )
+        # Strong MAR dependency on customer_tier: 55% missing for SMB, 4% missing for Enterprise
+        mar_mask = rng.random(n) < np.where(tiers == "SMB", 0.55, 0.04)
+        income[mar_mask] = np.nan
+
+        df = pd.DataFrame(
+            {
+                "account_id": [f"ACC-{i:04d}" for i in range(n)],
+                "customer_tier": tiers,
+                "income": np.round(income, 2),
+                "converted": rng.binomial(1, 0.35, size=n),
+            }
+        )
+        report = profile_dataset(df, target_col="converted")
+        assert "M2" in report.triggered_modules
+        assert "groupby(_ref['customer_tier']).median()" in report.remediation_code
+
+        cleaned_df = apply_remediation_code(df, report.remediation_code)
+        assert int(cleaned_df.isna().sum().sum()) == 0
+        assert "income_is_missing" in cleaned_df.columns
+        assert int(cleaned_df["income_is_missing"].sum()) == int(mar_mask.sum())
+
+        smb_missing = cleaned_df.loc[mar_mask & (tiers == "SMB"), "income"]
+        ent_missing = cleaned_df.loc[mar_mask & (tiers == "Enterprise"), "income"]
+        assert len(smb_missing) > 10 and len(ent_missing) >= 2
+        # Imputed values should reflect their respective subgroup medians (~30k vs ~120k), not global median
+        assert float(smb_missing.median()) < 40_000.0
+        assert float(ent_missing.median()) > 105_000.0
+
+        # Also check reference_df subgroup transfer without test leakage
+        x_train = df.iloc[:300].copy()
+        x_test = df.iloc[300:].copy()
+        ns: dict = {}
+        exec(report.remediation_code, ns)  # noqa: S102
+        cleaned_test = ns["clean_dataset"](x_test, reference_df=x_train)
+        assert int(cleaned_test.isna().sum().sum()) == 0
+        expected_smb_med = float(x_train.loc[x_train["customer_tier"] == "SMB", "income"].median())
+        test_smb_miss = cleaned_test.loc[x_test["income"].isna() & (x_test["customer_tier"] == "SMB"), "income"]
+        assert np.allclose(test_smb_miss.to_numpy(), expected_smb_med, atol=1e-4)
+
+    def test_m1_skips_date_components_and_m6_ignores_other_bucket(self):
+        rng = np.random.default_rng(314)
+        n = 420
+        # Calendar month 1-12 with slight concentration on month 6 matching median
+        months = rng.choice([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], size=n)
+        months[:45] = 6
+        # Day-of-week 0-6 with concentration on 3 matching median
+        dow = rng.choice([0, 1, 2, 3, 4, 5, 6], size=n)
+        dow[:45] = 3
+        # Consolidated "Other" category with n=12 (< 30) alongside healthy segments
+        cats = rng.choice(["Alpha", "Beta"], size=n).astype(object)
+        cats[:12] = "Other"
+
+        df = pd.DataFrame(
+            {
+                "order_month": months,
+                "order_dayofweek": dow,
+                "binary_flag": rng.choice([2, 5], size=n),
+                "category": cats,
+                "spend": np.round(rng.normal(100, 15, size=n), 2),
+            }
+        )
+        report = profile_dataset(df)
+        assert "M1" not in report.triggered_modules
+        assert "M6" not in report.triggered_modules
+
+    def test_m4_5th_95th_trimmed_variance_drops_noisy_outlier_dup(self):
+        rng = np.random.default_rng(271)
+        n = 400
+        stock = rng.integers(50, 350, size=n).astype(float)
+        # *_dup has 999999 extreme anomalies (inflating raw variance massively) + noise
+        stock_dup = stock + rng.normal(0, 1.0, size=n)
+        stock_dup[:8] = 999_999.0
+
+        df = pd.DataFrame(
+            {
+                "stock_qty": stock,
+                "stock_qty_dup": stock_dup,
+                "segment": rng.choice(["A", "B", "C"], size=n),
+            }
+        )
+        report = profile_dataset(df)
+        assert "M4" in report.triggered_modules
+        cleaned = apply_remediation_code(df, report.remediation_code, report=report)
+        assert "stock_qty" in cleaned.columns
+        assert "stock_qty_dup" not in cleaned.columns

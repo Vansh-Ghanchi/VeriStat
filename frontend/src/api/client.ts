@@ -109,3 +109,44 @@ export async function fetchPlainExplanation(jobId: string): Promise<ExplainRespo
   });
   return parseJsonOrThrow<ExplainResponse>(res);
 }
+
+export async function downloadCleanedDataset(
+  file: File,
+  targetCol?: string,
+  sheetName?: string
+): Promise<Blob> {
+  const formData = new FormData();
+  formData.append("file", file);
+  if (targetCol?.trim()) {
+    formData.append("target_col", targetCol.trim());
+  }
+  if (sheetName?.trim()) {
+    formData.append("sheet_name", sheetName.trim());
+  }
+
+  const res = await fetch(`${API_BASE_URL}/api/clean`, {
+    method: "POST",
+    body: formData,
+  });
+
+  if (!res.ok) {
+    if (res.status === 413) {
+      throw new Error("File too large: maximum upload size is 25 MB.");
+    }
+    if (res.status === 429) {
+      throw new Error("Rate limit exceeded (10 requests/minute). Please wait and retry.");
+    }
+    let detail = res.status === 422 ? "Invalid file format or parameters." : `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as { detail?: string };
+      if (errBody.detail) {
+        detail = errBody.detail;
+      }
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(detail);
+  }
+
+  return res.blob();
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -42,7 +44,15 @@ from backend.schemas import (
     SampleListResponse,
     SheetPreviewResponse,
 )
-from veristat_core import BENCHMARK_SPECS, get_benchmark_dataset, profile_dataset
+from veristat_core import (
+    BENCHMARK_SPECS,
+    apply_remediation_code,
+    get_benchmark_dataset,
+    load_dataframe_from_bytes,
+    profile_dataset,
+    sanitize_csv_cell,
+)
+from veristat_core.codegen import verify_cleaned_dataframe
 
 load_dotenv()
 
@@ -109,6 +119,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-VeriStat-Original-Score",
+        "X-VeriStat-Null-Count",
+        "X-VeriStat-Clean-Shape",
+    ],
 )
 
 
@@ -414,9 +430,10 @@ def analyze_sample(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Unknown sample dataset '{sample_name}'.",
         )
+    clean_target = (target_col or "").strip() or None
     job_id = str(uuid.uuid4())
     job_store.create_job(job_id)
-    background_tasks.add_task(_run_sample_job, job_id, sample_name, target_col)
+    background_tasks.add_task(_run_sample_job, job_id, sample_name, clean_target)
     return JobSubmissionResponse(
         job_id=job_id,
         status="queued",
@@ -476,6 +493,9 @@ async def analyze_upload(
     safe_name, _ = _validate_upload_metadata(file.filename, file.content_type)
     raw_bytes = await _read_upload_bytes_limited(file)
 
+    clean_target = (target_col or "").strip() or None
+    clean_sheet = (sheet_name or "").strip() or None
+
     job_id = str(uuid.uuid4())
     job_store.create_job(job_id)
     background_tasks.add_task(
@@ -483,14 +503,96 @@ async def analyze_upload(
         job_id,
         safe_name,
         raw_bytes,
-        target_col,
-        sheet_name,
+        clean_target,
+        clean_sheet,
     )
     return JobSubmissionResponse(
         job_id=job_id,
         status="queued",
         message="Dataset uploaded and queued for zero-retention statistical audit.",
     )
+
+
+@api_router.post("/clean")
+@limiter.limit("10/minute")
+async def clean_and_download_csv(
+    request: Request,
+    file: Annotated[UploadFile, File(...)],
+    target_col: Annotated[str | None, Form()] = None,
+    sheet_name: Annotated[str | None, Form()] = None,
+) -> StreamingResponse:
+    """Audit and clean the full uploaded dataset strictly in memory and stream a safe CSV."""
+    safe_name, suffix = _validate_upload_metadata(file.filename, file.content_type)
+    raw_bytes = await _read_upload_bytes_limited(file)
+
+    clean_target = (target_col or "").strip() or None
+    clean_sheet = (sheet_name or "").strip() or None
+
+    df_full = None
+    cleaned_df = None
+    csv_buf = None
+    try:
+        df_full, _ = load_dataframe_from_bytes(
+            raw_bytes,
+            ext=suffix,
+            sheet_name=clean_sheet,
+            target_col=clean_target,
+            max_rows=None,
+        )
+        del raw_bytes
+        raw_bytes = b""
+
+        report = profile_dataset(
+            df_full,
+            target_col=clean_target,
+            source_type=suffix.lstrip("."),
+        )
+        cleaned_df = apply_remediation_code(
+            df_full,
+            report.remediation_code,
+            target_col=clean_target,
+            report=report,
+        )
+        verify_cleaned_dataframe(
+            cleaned_df,
+            source_df=df_full,
+            report=report,
+            target_col=clean_target,
+            is_holdout=False,
+        )
+
+        for col in cleaned_df.columns:
+            series = cleaned_df[col]
+            if series.dtype.kind not in {"i", "u", "f", "b", "M"}:
+                cleaned_df[col] = series.map(sanitize_csv_cell)
+
+        csv_buf = io.BytesIO()
+        cleaned_df.to_csv(csv_buf, index=False, encoding="utf-8")
+        csv_bytes = csv_buf.getvalue()
+        sanitized_stem = SAFE_FILENAME_RE.sub("_", Path(safe_name).stem) or "dataset"
+        headers = {
+            "Content-Disposition": f'attachment; filename="cleaned_{sanitized_stem}.csv"',
+            "X-VeriStat-Original-Score": str(report.truth_score),
+            "X-VeriStat-Null-Count": "0",
+            "X-VeriStat-Clean-Shape": f"{cleaned_df.shape[0]}x{cleaned_df.shape[1]}",
+        }
+        return StreamingResponse(
+            iter([csv_bytes]),
+            media_type="text/csv; charset=utf-8",
+            headers=headers,
+        )
+    except HTTPException:
+        raise
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to clean dataset: {exc}",
+        ) from exc
+    finally:
+        del raw_bytes, df_full, cleaned_df, csv_buf
+        gc.collect()
 
 
 @api_router.get("/status/{job_id}", response_model=JobStatusResponse)
